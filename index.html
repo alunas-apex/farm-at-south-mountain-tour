@@ -5450,7 +5450,7 @@ var STOPS = {
 };
 var dive = { active:false, id:null, ch:-1, t:0, cur:0 };
 var focus = { active:false, id:null, ch:-1, blend:0, exiting:false, savedY:0, anim:null,
-  scanPC:null, scanLC:null, scanC:null, holdUntil:0,
+  scanPC:null, scanLC:null, scanC:null, holdUntil:0, lockGesture:false, touchDown:false, lastWheelAt:0,
   /* scroll-through state: sRaw accumulates the visitor's scroll gestures
      inside the venue (past either end = scroll out); progress is the
      clamped 0..1 drive for camera + stages; progS is its smoothed twin */
@@ -8974,12 +8974,21 @@ function setupVenueInteraction(){
   window.addEventListener('wheel', function(e){
     if (!focus.active || focus.exiting || focus.anim) return;
     e.preventDefault();
+    /* a wheel burst arriving after a quiet gap is a NEW gesture; a
+       continuous momentum tail (events every few ms) is the SAME one */
+    var wNow = performance.now();
+    if (wNow - (focus.lastWheelAt || 0) > 200) venueGestureStart();
+    focus.lastWheelAt = wNow;
     var d = e.deltaY || 0;
     if (e.deltaMode === 1) d *= 16; else if (e.deltaMode === 2) d *= window.innerHeight;
     venueScrollBy(d);
   }, { passive:false });
   el.addEventListener('touchstart', function(e){
-    if (e.touches && e.touches.length) focus.lastTouchY = e.touches[0].clientY;
+    if (e.touches && e.touches.length){
+      /* a finger coming down when none was down starts a NEW gesture */
+      if (!focus.touchDown){ focus.touchDown = true; venueGestureStart(); }
+      focus.lastTouchY = e.touches[0].clientY;
+    }
   }, { passive:true });
   el.addEventListener('touchmove', function(e){
     if (!focus.active) return;
@@ -8989,9 +8998,11 @@ function setupVenueInteraction(){
     if (focus.lastTouchY !== null && focus.lastTouchY !== undefined) venueScrollBy((focus.lastTouchY - y) * 2.1);
     focus.lastTouchY = y;
   }, { passive:false });
-  el.addEventListener('touchend', function(){ focus.lastTouchY = null; });
+  el.addEventListener('touchend', function(e){ focus.lastTouchY = null; if (!e.touches || !e.touches.length) focus.touchDown = false; });
+  el.addEventListener('touchcancel', function(){ focus.lastTouchY = null; focus.touchDown = false; });
   window.addEventListener('keydown', function(e){
     if (!focus.active || focus.exiting || focus.anim) return;
+    if (!e.repeat) venueGestureStart();   /* a fresh key press is a new gesture; auto-repeat is the same one */
     var step = 0;
     if (e.key === "ArrowDown" || e.key === "PageDown" || e.key === " ") step = 340;
     else if (e.key === "ArrowUp" || e.key === "PageUp") step = -340;
@@ -9011,10 +9022,28 @@ var VENUE_SCROLL_TRAVEL = 2600, VENUE_SCROLL_OUT = 0.18;
    scan advances at most ONE stage per hold, in either direction.
    Only after the last stage can a further push scroll out. */
 var VENUE_HOLD_MS = 1200;
+/* THE GESTURE LOCK (Andrew 2026-12-23, the iPhone self-advance fix):
+   the time hold alone was NOT enough. Progress parks exactly on a
+   scene boundary, so ANY scroll input arriving after the 1.2 s hold
+   expired crossed into the next scene — and on a phone that input
+   always arrives: one slow swipe streams touchmove events for well
+   past 1.2 s, a resting finger keeps firing micro-moves, and a
+   trackpad's momentum tail outlives the hold too. The scene paused,
+   then "went on by itself". Now a scene advance also LOCKS the
+   gate, and only a genuinely NEW gesture begun after the hold can
+   unlock it: a fresh finger-down after a full lift, a wheel burst
+   after a quiet gap, or a fresh key press. Input from a gesture
+   that was already in flight when the hold ended is absorbed for
+   as long as that gesture lasts — it can never spend a second
+   scene. */
+function venueGestureStart(){
+  if (focus.lockGesture && performance.now() >= (focus.holdUntil || 0)) focus.lockGesture = false;
+}
 function venueScrollBy(dpx){
   if (!focus.active || focus.exiting) return;
   var now = performance.now();
   if (focus.holdUntil && now < focus.holdUntil) return;   /* dwelling on a scene: absorb the scroll */
+  if (focus.lockGesture) return;   /* this gesture already spent its one scene — a NEW gesture after the hold is required */
   focus.sRaw += dpx / VENUE_SCROLL_TRAVEL;
   focus.sRaw = Math.max(-1.3, Math.min(1.3, focus.sRaw));
   var target = Math.max(0, Math.min(1, focus.sRaw));
@@ -9026,10 +9055,12 @@ function venueScrollBy(dpx){
       target = (dispStage + 1) / nStages;              /* land exactly on the new scene and hold */
       focus.sRaw = target;
       focus.holdUntil = now + VENUE_HOLD_MS;
+      focus.lockGesture = true;                        /* one scene per gesture: the next advance needs a NEW gesture */
     } else if (tgtStage < dispStage){
       target = Math.max(0, dispStage / nStages - 0.0015);
       focus.sRaw = target;
       focus.holdUntil = now + VENUE_HOLD_MS;
+      focus.lockGesture = true;                        /* one scene per gesture, backwards too */
     }
   }
   focus.progress = target;
@@ -9064,7 +9095,7 @@ function enterFocus(id){
   if (need && !loadedModels[need]) parseModel(need);
   focus.active = true; focus.id = id; focus.ch = st.ch; focus.exiting = false;
   focus.savedY = window.scrollY || window.pageYOffset || 0;
-  focus.sRaw = 0; focus.progress = 0; focus.progS = 0; focus.stageIdx = -1; focus.lastTouchY = null; focus.holdUntil = 0;
+  focus.sRaw = 0; focus.progress = 0; focus.progS = 0; focus.stageIdx = -1; focus.lastTouchY = null; focus.holdUntil = 0; focus.lockGesture = false; focus.touchDown = false; focus.lastWheelAt = 0;
   /* the scroll path through the venue: entrance framing → in close →
      deep inside → out the far side, back toward the tour stop */
   focus.pathP = [st.focus, st.dive, st.deep, st.stop].map(function(a){ return new THREE.Vector3(a[0], a[1], a[2]); });
@@ -9187,7 +9218,7 @@ function exitFocus(){
 }
 function finishExit(){
   focus.active = false; focus.exiting = false; focus.id = null; focus.anim = null; focus.blend = 0;
-  focus.sRaw = 0; focus.progress = 0; focus.progS = 0; focus.pathP = null; focus.pathL = null; focus.stageIdx = -1; focus.stageNames = [];
+  focus.sRaw = 0; focus.progress = 0; focus.progS = 0; focus.pathP = null; focus.pathL = null; focus.stageIdx = -1; focus.stageNames = []; focus.holdUntil = 0; focus.lockGesture = false; focus.touchDown = false; focus.lastWheelAt = 0;
   focus.scanPC = null; focus.scanLC = null; focus.scanC = null;
   if (focusVignette) focusVignette.style.background = "";
   if (scene && scene.fog){ scene.fog.near = 180; scene.fog.far = 850; }
